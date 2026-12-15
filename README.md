@@ -107,7 +107,7 @@ python src/app.py
 2. La plataforma carga automáticamente en modo demostración
 3. La app consulta MT5 cada segundo si hay una terminal conectada; Yahoo Finance se sondea cada cinco segundos y entrega barras de un minuto que pueden retrasarse. Fuera del horario se conserva y marca el último precio.
 
-En desarrollo local, `ENABLE_SIMULATED_MARKET_FEED=true` mueve el gráfico con precios sintéticos cuando MT5 y Yahoo no entregan cotizaciones; el dashboard los etiqueta como simulación y no los presenta como mercado real. La opción está desactivada en `.env.example` y la app rechaza activarla en producción. No uses señales de este feed para decidir operaciones.
+En desarrollo local, `ENABLE_SIMULATED_MARKET_FEED=true` mueve el gráfico con precios sintéticos cuando MT5 y Yahoo no entregan cotizaciones; el dashboard los etiqueta como simulación y no los presenta como mercado real. La opción está desactivada por defecto y la app rechaza activarla en producción. No uses señales de este feed para decidir operaciones.
 
 #### Cotización MT5 opcional (Windows)
 Para recibir ticks del bróker en lugar de las barras retrasadas de Yahoo:
