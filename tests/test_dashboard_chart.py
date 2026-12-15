@@ -192,6 +192,69 @@ class TestDashboardChart(unittest.TestCase):
                 app_module.TRADING_DATA['recent_ticks'] = previous_ticks
                 app_module.TRADING_DATA['market_depth'] = previous_depth
 
+    def test_local_simulated_feed_advances_chart_when_providers_have_no_quote(self):
+        keys = (
+            'symbol', 'price', 'price_history', 'price_source',
+            'price_updated_at', 'market_candles', 'liquidity',
+            'market_depth', 'recent_ticks'
+        )
+        with app_module.PRICE_LOCK:
+            previous = {key: app_module.TRADING_DATA.get(key) for key in keys}
+            app_module.TRADING_DATA.update({
+                'symbol': 'XAUUSD',
+                'price': 2650.50,
+                'price_history': [2650.40, 2650.50],
+                'price_source': None,
+                'price_updated_at': None,
+                'market_candles': [],
+                'liquidity': {'available': False},
+                'market_depth': {'available': False, 'bids': [], 'asks': []},
+                'recent_ticks': []
+            })
+
+        try:
+            with patch.object(app_module, 'ENABLE_SIMULATED_MARKET_FEED', True), \
+                    patch.object(app_module, 'MARKET_DATA_AVAILABLE', False), \
+                    patch.object(app_module.random, 'gauss', return_value=0.02):
+                updated = app_module.update_market_price_once()
+
+            self.assertTrue(updated)
+            self.assertNotEqual(app_module.TRADING_DATA['price'], 2650.50)
+            self.assertEqual(
+                app_module.TRADING_DATA['price_source'],
+                'Simulación local (sin cotización externa)'
+            )
+            self.assertIsNotNone(app_module.TRADING_DATA['price_updated_at'])
+            self.assertEqual(app_module.TRADING_DATA['price_history'][-1],
+                             app_module.TRADING_DATA['price'])
+            self.assertFalse(app_module.TRADING_DATA['market_candles'])
+            self.assertFalse(app_module.TRADING_DATA['liquidity']['available'])
+            self.assertEqual(app_module.TRADING_DATA['recent_ticks'][-1]['source'],
+                             app_module.TRADING_DATA['price_source'])
+        finally:
+            with app_module.PRICE_LOCK:
+                app_module.TRADING_DATA.update(previous)
+
+    def test_simulated_feed_is_disabled_without_explicit_opt_in(self):
+        with app_module.PRICE_LOCK:
+            previous_price = app_module.TRADING_DATA['price']
+            previous_history = app_module.TRADING_DATA['price_history']
+            app_module.TRADING_DATA['price'] = 2650.50
+            app_module.TRADING_DATA['price_history'] = [2650.40, 2650.50]
+
+        try:
+            with patch.object(app_module, 'ENABLE_SIMULATED_MARKET_FEED', False), \
+                    patch.object(app_module, 'MARKET_DATA_AVAILABLE', False):
+                updated = app_module.update_market_price_once()
+
+            self.assertFalse(updated)
+            self.assertEqual(app_module.TRADING_DATA['price'], 2650.50)
+            self.assertEqual(app_module.TRADING_DATA['price_history'], [2650.40, 2650.50])
+        finally:
+            with app_module.PRICE_LOCK:
+                app_module.TRADING_DATA['price'] = previous_price
+                app_module.TRADING_DATA['price_history'] = previous_history
+
     def test_market_tick_publishes_liquidity_for_the_active_symbol(self):
         candle = {
             'time': '2026-10-30T16:59:00-04:00',

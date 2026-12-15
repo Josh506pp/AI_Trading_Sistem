@@ -21,7 +21,7 @@ class TestPredictionQuality(unittest.TestCase):
         self.engine = PredictionEngine()
 
     def test_trade_requires_confirmed_direction_and_at_least_two_to_one_reward(self):
-        prices = [100 + index * 0.08 + math.sin(index * 0.7) * 0.4 for index in range(120)]
+        prices = [100 + index * 0.08 + math.sin(index * 0.7) * 0.4 for index in range(1000)]
         bands = calculate_bollinger_bands(prices)
         signal = self.engine.get_prediction_signal(
             prices,
@@ -111,7 +111,7 @@ class TestPredictionQuality(unittest.TestCase):
         self.assertLess(signal['risk_reward'], 2.0)
 
     def test_confirmed_downtrend_generates_short_setup(self):
-        prices = [120 - index * 0.08 + math.sin(index) * 0.2 for index in range(120)]
+        prices = [120 - index * 0.08 + math.sin(index) * 0.2 for index in range(240)]
         bands = calculate_bollinger_bands(prices)
         signal = self.engine.get_prediction_signal(
             prices,
@@ -219,12 +219,14 @@ class TestPredictionQuality(unittest.TestCase):
         self.assertEqual(samples, 20)
         self.assertEqual(accuracy, 0.5)
 
-    def test_adaptive_walk_forward_waits_until_overlapping_horizon_labels_mature(self):
+    def test_adaptive_walk_forward_uses_mature_nonoverlapping_horizon_labels(self):
         prices = [100.0 + (index % 2) for index in range(50)]
         observed_model_samples = []
+        forecast_history_lengths = []
         original_weight_calculator = PredictionEngine._adaptive_model_weights
 
         def forecast_up(history, _periods):
+            forecast_history_lengths.append(len(history))
             return {'price': history[-1] + 1.0}
 
         def observe_weights(model_performance):
@@ -244,7 +246,12 @@ class TestPredictionQuality(unittest.TestCase):
                 ):
             self.engine._walk_forward_accuracy(prices, periods=3, max_windows=10)
 
-        self.assertEqual(observed_model_samples[:4], [0, 0, 0, 4])
+        self.assertEqual(observed_model_samples[:4], [0, 4, 8, 12])
+        origins = forecast_history_lengths[::4]
+        self.assertTrue(all(
+            later - earlier == 3
+            for earlier, later in zip(origins, origins[1:])
+        ))
 
     def test_walk_forward_accuracy_excludes_model_vote_conflicts(self):
         prices = [100.0 + (index % 2) for index in range(50)]
@@ -308,6 +315,7 @@ class TestPredictionQuality(unittest.TestCase):
     def test_free_user_cannot_call_prediction_routes(self):
         free_user = SimpleNamespace(
             id=987654,
+            is_admin=False,
             subscription_plan='FREE',
             has_active_subscription=lambda: True
         )
@@ -359,6 +367,7 @@ class TestPredictionQuality(unittest.TestCase):
         app_module.invalidate_prediction_cache(symbol)
         premium_user = SimpleNamespace(
             id=987654,
+            is_admin=False,
             subscription_plan='PREMIUM',
             has_active_subscription=lambda: True
         )

@@ -5,6 +5,7 @@ Users, subscriptions, trades, etc.
 """
 
 from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy import inspect, text
 from werkzeug.security import generate_password_hash, check_password_hash
 from datetime import datetime, timedelta
 
@@ -43,6 +44,11 @@ class User(db.Model):
     # Active status
     is_active = db.Column(db.Boolean, default=True)
     last_login = db.Column(db.DateTime)
+    role = db.Column(db.String(32), nullable=False, default='user', server_default='user')
+
+    @property
+    def is_admin(self):
+        return self.role == 'admin'
     
     # Relations
     login_sessions = db.relationship('LoginSession', back_populates='user', cascade='all, delete-orphan')
@@ -103,6 +109,7 @@ class User(db.Model):
             'subscription_expires': self.subscription_expires.isoformat() if self.subscription_expires else None,
             'subscription_status': self.subscription_status,
             'is_active': self.is_active,
+            'role': self.role,
             'created_at': self.created_at.isoformat(),
             'balance': self.balance,
             'total_trades': self.total_trades,
@@ -273,6 +280,15 @@ def init_db(app):
     """Initialize tables without shared demo accounts or passwords."""
     with app.app_context():
         db.create_all()
+        user_columns = {
+            column['name'] for column in inspect(db.engine).get_columns('users')
+        }
+        if 'role' not in user_columns:
+            with db.engine.begin() as connection:
+                connection.execute(text(
+                    "ALTER TABLE users ADD COLUMN role "
+                    "VARCHAR(32) NOT NULL DEFAULT 'user'"
+                ))
         legacy_shared_accounts = (
             ('admin', 'admin@example.com'),
             ('trader', 'trader@example.com'),

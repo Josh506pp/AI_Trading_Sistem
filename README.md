@@ -30,7 +30,7 @@ Asistente de Trading Inteligente es una aplicación Flask de análisis de mercad
 - Detección de patrones en movimientos
 - Asistente de IA conversacional
 - Alertas inteligentes por volatilidad
-- Pesos adaptativos por modelo, calculados con hasta 240 ventanas walk-forward; el prior da 40% a regresión lineal y 20% a cada otro modelo. Las etiquetas usan exactamente el horizonte solicitado y solo actualizan pesos cuando ese horizonte ya terminó; la precisión solo cuenta señales alineadas
+- Pesos adaptativos por modelo, calculados con hasta 240 ventanas walk-forward no solapadas y espaciadas según el horizonte; el prior da 40% a regresión lineal y 20% a cada otro modelo. Las etiquetas usan exactamente el horizonte solicitado y solo actualizan pesos cuando ese horizonte ya terminó; la precisión solo cuenta señales alineadas
 - La confianza representa acuerdo de modelos, no probabilidad de ganar; no se ingieren operaciones privadas de traders profesionales
 
 ### Sistema de Suscripciones
@@ -46,6 +46,10 @@ Asistente de Trading Inteligente es una aplicación Flask de análisis de mercad
 - Rate limiting por IP (10-100 req/min)
 - Encriptación de datos sensibles
 - CORS y headers de seguridad
+- Rol `admin` explícito, separado del nombre de usuario; `/admin` permite gestionar cuentas, roles, estado y contraseñas temporales
+- Las cuentas ordinarias no pueden asignarse roles administrativos desde el registro
+
+La administración no crea pagos PayPal ni elimina las protecciones de trading: las funciones PREMIUM están habilitadas para administradores para pruebas, mientras las operaciones siguen limitadas a MT5 demo. La primera cuenta administradora debe ser promovida por el operador local de confianza directamente en la base de datos.
 
 ### Interfaz Moderna
 - Dark mode con tema dorado/morado
@@ -102,6 +106,8 @@ python src/app.py
 1. Abre [http://localhost:5000/dashboard](http://localhost:5000/dashboard)
 2. La plataforma carga automáticamente en modo demostración
 3. La app consulta MT5 cada segundo si hay una terminal conectada; Yahoo Finance se sondea cada cinco segundos y entrega barras de un minuto que pueden retrasarse. Fuera del horario se conserva y marca el último precio.
+
+En desarrollo local, `ENABLE_SIMULATED_MARKET_FEED=true` mueve el gráfico con precios sintéticos cuando MT5 y Yahoo no entregan cotizaciones; el dashboard los etiqueta como simulación y no los presenta como mercado real. La opción está desactivada en `.env.example` y la app rechaza activarla en producción. No uses señales de este feed para decidir operaciones.
 
 #### Cotización MT5 opcional (Windows)
 Para recibir ticks del bróker en lugar de las barras retrasadas de Yahoo:

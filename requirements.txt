@@ -39,7 +39,7 @@ waitress==2.1.2
 requests==2.31.0
 
 # Optional: For API security
-PyJWT==2.8.1
+# PyJWT==2.8.0
 
 # Database
 SQLAlchemy==2.0.23

@@ -423,6 +423,126 @@ class TestAuthentication(IsolatedDatabaseTestCase):
         self.assertFalse(data['success'])
 
 
+class TestAdminAuthorization(IsolatedDatabaseTestCase):
+    def setUp(self):
+        super().setUp()
+        with self.app.app_context():
+            self.admin = User(
+                email='system-admin@example.com',
+                username='system_admin',
+                role='admin',
+                subscription_plan='FREE'
+            )
+            self.admin.set_password('adminpassword123')
+            self.user = User(
+                email='ordinary-user@example.com',
+                username='ordinary_user',
+                subscription_plan='FREE'
+            )
+            self.user.set_password('userpassword123')
+            db.session.add_all([self.admin, self.user])
+            db.session.commit()
+            self.admin_id = self.admin.id
+            self.user_id = self.user.id
+
+    def test_public_registration_cannot_assign_admin_role(self):
+        response = self.app.test_client().post('/api/auth/register', json={
+            'email': 'self-promote@example.com',
+            'username': 'self_promote',
+            'password': 'password123',
+            'role': 'admin'
+        })
+
+        self.assertEqual(response.status_code, 201)
+        with self.app.app_context():
+            user = User.query.filter_by(username='self_promote').one()
+            self.assertEqual(user.role, 'user')
+
+    def login(self, username, password):
+        client = self.app.test_client()
+        response = client.post('/api/auth/login', json={
+            'email': username,
+            'password': password
+        })
+        self.assertEqual(response.status_code, 200)
+        return client
+
+    def test_admin_routes_require_admin_role(self):
+        self.assertEqual(
+            self.app.test_client().get('/api/admin/users').status_code, 401
+        )
+        ordinary_client = self.login('ordinary-user@example.com', 'userpassword123')
+        self.assertEqual(ordinary_client.get('/api/admin/users').status_code, 403)
+        self.assertEqual(ordinary_client.get('/admin').status_code, 403)
+
+        admin_client = self.login('system-admin@example.com', 'adminpassword123')
+        page = admin_client.get('/admin')
+        response = admin_client.get('/api/admin/users')
+        self.assertEqual(page.status_code, 200)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.get_json()['users']), 2)
+        self.assertNotIn('password_hash', response.get_data(as_text=True))
+
+    def test_admin_gets_premium_access_and_can_manage_user_role_and_plan(self):
+        admin_client = self.login('system-admin@example.com', 'adminpassword123')
+        self.assertEqual(admin_client.get('/api/chat/history').status_code, 200)
+        subscription = admin_client.get('/api/subscription/current').get_json()
+        self.assertEqual(subscription['subscription']['plan'], 'PREMIUM')
+        self.assertTrue(subscription['subscription']['is_active'])
+
+        update = admin_client.patch(f'/api/admin/users/{self.user_id}', json={
+            'subscription_plan': 'PREMIUM',
+            'is_active': True
+        })
+        self.assertEqual(update.status_code, 200)
+        ordinary_client = self.login('ordinary-user@example.com', 'userpassword123')
+        self.assertEqual(ordinary_client.get('/api/chat/history').status_code, 403)
+
+        role_update = admin_client.patch(f'/api/admin/users/{self.user_id}', json={
+            'role': 'admin'
+        })
+        self.assertEqual(role_update.status_code, 200)
+        with self.app.app_context():
+            user = db.session.get(User, self.user_id)
+            self.assertEqual(user.role, 'admin')
+            self.assertEqual(user.subscription_plan, 'PREMIUM')
+            self.assertTrue(user.is_active)
+
+        self.assertEqual(ordinary_client.get('/api/chat/history').status_code, 200)
+
+    def test_admin_cannot_revoke_own_access(self):
+        admin_client = self.login('system-admin@example.com', 'adminpassword123')
+        demote = admin_client.patch(f'/api/admin/users/{self.admin_id}', json={
+            'role': 'user'
+        })
+        disable = admin_client.patch(f'/api/admin/users/{self.admin_id}', json={
+            'is_active': False
+        })
+        self.assertEqual(demote.status_code, 400)
+        self.assertEqual(disable.status_code, 400)
+
+    def test_admin_password_reset_revokes_existing_sessions(self):
+        user_client = self.login('ordinary-user@example.com', 'userpassword123')
+        admin_client = self.login('system-admin@example.com', 'adminpassword123')
+        with user_client.session_transaction() as state:
+            old_token = state['session_token']
+
+        response = admin_client.post(
+            f'/api/admin/users/{self.user_id}/reset-password', json={}
+        )
+
+        self.assertEqual(response.status_code, 200)
+        temporary_password = response.get_json()['temporary_password']
+        with self.app.app_context():
+            user = db.session.get(User, self.user_id)
+            old_session = LoginSession.query.filter_by(
+                session_token=old_token
+            ).one()
+            self.assertTrue(user.check_password(temporary_password))
+            self.assertFalse(old_session.is_active)
+        self.assertEqual(user_client.get('/api/auth/me').status_code, 401)
+
+
 class TestSubscription(IsolatedDatabaseTestCase):
     """Tests para suscripción"""
     

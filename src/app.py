@@ -79,8 +79,12 @@ try:
     from .prediction_system import prediction_engine
     PREDICTION_AVAILABLE = True
 except ImportError:
-    prediction_engine = None
-    PREDICTION_AVAILABLE = False
+    try:
+        from prediction_system import prediction_engine
+        PREDICTION_AVAILABLE = True
+    except ImportError:
+        prediction_engine = None
+        PREDICTION_AVAILABLE = False
 
 try:
     from .technical_indicators import (
@@ -196,6 +200,12 @@ def resolve_database_path(environment, default_path):
 
 app = Flask(__name__)
 app.secret_key = resolve_flask_secret_key(os.environ)
+ENABLE_SIMULATED_MARKET_FEED = (
+    os.environ.get('ENABLE_SIMULATED_MARKET_FEED', 'false').strip().lower()
+    in {'1', 'true', 'yes', 'on'}
+)
+if os.environ.get('FLASK_ENV', '').lower() == 'production' and ENABLE_SIMULATED_MARKET_FEED:
+    raise RuntimeError('ENABLE_SIMULATED_MARKET_FEED cannot be enabled in production.')
 
 # Configuración de base de datos
 default_db_path = os.path.join(os.path.dirname(__file__), '..', 'trading_platform.db')
@@ -341,9 +351,13 @@ def _run_demo_chat_trade_job(job_id, user_id, symbol):
             try:
                 user = db.session.get(User, user_id) if DB_AVAILABLE else None
                 if (
-                    user is None or user.subscription_plan != 'PREMIUM' or
-                    not user.has_active_subscription() or
-                    not has_verified_paid_subscription(user)
+                    user is None or (
+                        not user.is_admin and (
+                            user.subscription_plan != 'PREMIUM' or
+                            not user.has_active_subscription() or
+                            not has_verified_paid_subscription(user)
+                        )
+                    )
                 ):
                     raise DemoTradeRejected(
                         'El comando de operación demo requiere una suscripción PREMIUM activa.'
@@ -1191,6 +1205,61 @@ def update_market_price_once():
                 except (KeyError, TypeError, ValueError):
                     print(f'Precio de mercado inválido para {symbol}: {quote}')
 
+    if not updated and ENABLE_SIMULATED_MARKET_FEED:
+        with PRICE_LOCK:
+            if symbol == TRADING_DATA.get('symbol'):
+                params = (
+                    get_simulation_params(symbol) if SYMBOLS_AVAILABLE else
+                    {'volatility': 0.00008, 'decimals': 5}
+                )
+                decimals = int(params.get('decimals', 5))
+                volatility = max(
+                    float(params.get('volatility', 0.00008)) * 0.15,
+                    float(TRADING_DATA['price']) * 0.000001
+                )
+                simulated_price = round(
+                    max(0.00000001, TRADING_DATA['price'] + random.gauss(0, volatility)),
+                    decimals
+                )
+                if simulated_price == TRADING_DATA['price']:
+                    minimum_tick = 10 ** -decimals
+                    simulated_price = round(
+                        max(
+                            minimum_tick,
+                            TRADING_DATA['price'] +
+                            random.choice((-minimum_tick, minimum_tick))
+                        ),
+                        decimals
+                    )
+
+                timestamp = datetime.utcnow().isoformat(timespec='seconds') + 'Z'
+                source = 'Simulación local (sin cotización externa)'
+                TRADING_DATA['price'] = simulated_price
+                TRADING_DATA['price_history'] = (
+                    TRADING_DATA['price_history'][-999:] + [simulated_price]
+                )
+                TRADING_DATA['price_source'] = source
+                TRADING_DATA['price_updated_at'] = timestamp
+                TRADING_DATA['market_candles'] = []
+                TRADING_DATA['liquidity'] = {
+                    'available': False,
+                    'flow_bias': 'SIN DATOS',
+                    'note': 'Feed simulado: no se calculan métricas de mercado real.'
+                }
+                TRADING_DATA['market_depth'] = {
+                    'available': False, 'source': 'mt5_dom', 'bids': [], 'asks': []
+                }
+                ticks = TRADING_DATA['recent_ticks']
+                ticks.append({
+                    'timestamp': timestamp,
+                    'price': simulated_price,
+                    'bid': None,
+                    'ask': None,
+                    'source': source
+                })
+                del ticks[:-2000]
+                updated = True
+
     with PRICE_LOCK:
         try:
             check_market_alerts()
@@ -1302,6 +1371,10 @@ def check_subscription(required_plan='FREE'):
             user = get_current_user()
             if not user:
                 return jsonify({'success': False, 'error': 'Autenticación requerida'}), 401
+
+            if user.is_admin:
+                request.user = user
+                return f(*args, **kwargs)
             
             if required_plan == 'PRO':
                 if (
@@ -1330,6 +1403,19 @@ def check_subscription(required_plan='FREE'):
             return f(*args, **kwargs)
         return decorated_function
     return decorator
+
+
+def admin_required(f):
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        user = get_current_user()
+        if not user:
+            return jsonify({'success': False, 'error': 'Autenticación requerida'}), 401
+        if not user.is_admin:
+            return jsonify({'success': False, 'error': 'Se requiere rol de administrador'}), 403
+        request.user = user
+        return f(*args, **kwargs)
+    return decorated_function
 
 # ====================================================================
 # RUTAS DE AUTENTICACIÓN
@@ -1503,13 +1589,280 @@ def api_get_current_user():
         return jsonify({'success': False, 'error': 'No autenticado'}), 401
     
     user_data = user.to_dict(include_sensitive=True)
-    if user.subscription_plan != 'FREE' and not has_verified_paid_subscription(user):
+    if user.is_admin:
+        user_data['subscription_plan'] = 'PREMIUM'
+        user_data['subscription_status'] = 'active'
+    elif user.subscription_plan != 'FREE' and not has_verified_paid_subscription(user):
         user_data['subscription_plan'] = 'FREE'
         user_data['subscription_status'] = 'payment_required'
     return jsonify({
         'success': True,
         'user': user_data
     })
+
+
+ADMIN_HTML = """<!doctype html>
+<html lang="es">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Administración</title>
+    <style>
+        body { margin: 0; padding: 24px; background: #101015; color: #eee; font: 14px Arial, sans-serif; }
+        main { max-width: 1200px; margin: auto; }
+        a, button { color: #e4c15a; }
+        table { width: 100%; border-collapse: collapse; margin-top: 20px; }
+        th, td { padding: 10px; border-bottom: 1px solid #34343b; text-align: left; }
+        select, button { background: #1d1d25; border: 1px solid #555; border-radius: 4px; padding: 7px; }
+        button { cursor: pointer; margin-right: 5px; }
+        .notice { color: #bbb; }
+        .error { color: #ff7777; }
+    </style>
+</head>
+<body>
+<main>
+    <h1>Administración del sistema</h1>
+    <p><a href="/dashboard">Volver al dashboard</a></p>
+    <p class="notice">Puedes administrar cuentas, roles y planes. Los planes de pago requieren verificación de PayPal para usuarios normales. El rol admin tiene acceso PREMIUM de prueba; las protecciones de trading real siguen activas.</p>
+    <p id="message" aria-live="polite"></p>
+    <table>
+        <thead><tr><th>Usuario</th><th>Correo</th><th>Rol</th><th>Plan</th><th>Activo</th><th>Acciones</th></tr></thead>
+        <tbody id="users"></tbody>
+    </table>
+</main>
+<script>
+async function requestJson(url, options) {
+    const response = await fetch(url, options || {});
+    const data = await response.json();
+    if (!response.ok || !data.success) throw new Error(data.error || 'Solicitud fallida');
+    return data;
+}
+function addTextCell(row, value) {
+    const cell = document.createElement('td');
+    cell.textContent = value == null ? '' : String(value);
+    row.appendChild(cell);
+    return cell;
+}
+function addSelect(cell, values, current) {
+    const select = document.createElement('select');
+    values.forEach(value => {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = value;
+        select.appendChild(option);
+    });
+    select.value = current;
+    cell.appendChild(select);
+    return select;
+}
+async function loadUsers() {
+    const data = await requestJson('/api/admin/users');
+    const body = document.getElementById('users');
+    body.replaceChildren();
+    data.users.forEach(user => {
+        const row = document.createElement('tr');
+        addTextCell(row, user.username);
+        addTextCell(row, user.email);
+        const roleCell = document.createElement('td');
+        const role = addSelect(roleCell, ['user', 'admin'], user.role);
+        row.appendChild(roleCell);
+        const planCell = document.createElement('td');
+        const plan = addSelect(planCell, ['FREE', 'PRO', 'PREMIUM'], user.subscription_plan);
+        row.appendChild(planCell);
+        const activeCell = document.createElement('td');
+        const active = document.createElement('input');
+        active.type = 'checkbox';
+        active.checked = user.is_active;
+        activeCell.appendChild(active);
+        row.appendChild(activeCell);
+        const actionCell = document.createElement('td');
+        const save = document.createElement('button');
+        save.textContent = 'Guardar';
+        save.addEventListener('click', async () => {
+            try {
+                await requestJson('/api/admin/users/' + user.id, {
+                    method: 'PATCH',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({
+                        role: role.value,
+                        subscription_plan: plan.value,
+                        is_active: active.checked
+                    })
+                });
+                document.getElementById('message').textContent = 'Cambios guardados.';
+                await loadUsers();
+            } catch (error) {
+                document.getElementById('message').textContent = error.message;
+                document.getElementById('message').className = 'error';
+            }
+        });
+        const reset = document.createElement('button');
+        reset.textContent = 'Nueva clave temporal';
+        reset.addEventListener('click', async () => {
+            if (!window.confirm('¿Generar una clave temporal y cerrar sus sesiones?')) return;
+            try {
+                const result = await requestJson('/api/admin/users/' + user.id + '/reset-password', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({})
+                });
+                window.alert('Clave temporal (se muestra una sola vez):\\n' + result.temporary_password);
+            } catch (error) {
+                document.getElementById('message').textContent = error.message;
+                document.getElementById('message').className = 'error';
+            }
+        });
+        actionCell.append(save, reset);
+        row.appendChild(actionCell);
+        body.appendChild(row);
+    });
+}
+loadUsers().catch(error => {
+    document.getElementById('message').textContent = error.message;
+    document.getElementById('message').className = 'error';
+});
+</script>
+</body>
+</html>"""
+
+
+@app.route('/admin')
+def admin_dashboard():
+    user = get_current_user()
+    if not user:
+        return redirect('/login')
+    if not user.is_admin:
+        return 'Se requiere rol de administrador.', 403
+    return render_template_string(ADMIN_HTML)
+
+
+@app.route('/api/admin/users')
+@admin_required
+def api_admin_list_users():
+    users = User.query.order_by(User.created_at.desc(), User.id.desc()).all()
+    return jsonify({
+        'success': True,
+        'users': [{
+            'id': user.id,
+            'username': user.username,
+            'email': user.email,
+            'role': user.role,
+            'subscription_plan': user.subscription_plan,
+            'subscription_status': user.subscription_status,
+            'subscription_expires': (
+                user.subscription_expires.isoformat()
+                if user.subscription_expires else None
+            ),
+            'is_active': user.is_active,
+            'last_login': user.last_login.isoformat() if user.last_login else None
+        } for user in users]
+    })
+
+
+@app.route('/api/admin/users/<int:user_id>', methods=['PATCH'])
+@admin_required
+@rate_limit(30)
+def api_admin_update_user(user_id):
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not data:
+        return jsonify({'success': False, 'error': 'Se requiere un objeto JSON.'}), 400
+    allowed_fields = {'role', 'subscription_plan', 'is_active'}
+    if set(data) - allowed_fields:
+        return jsonify({'success': False, 'error': 'Campo administrativo no permitido.'}), 400
+
+    user = db.session.get(User, user_id)
+    if not user:
+        return jsonify({'success': False, 'error': 'Usuario no encontrado.'}), 404
+
+    new_role = data.get('role', user.role)
+    new_active = data.get('is_active', user.is_active)
+    new_plan = data.get('subscription_plan', user.subscription_plan)
+    if new_role not in ('user', 'admin'):
+        return jsonify({'success': False, 'error': 'Rol no válido.'}), 400
+    if type(new_active) is not bool:
+        return jsonify({'success': False, 'error': 'is_active debe ser booleano.'}), 400
+    if new_plan not in ('FREE', 'PRO', 'PREMIUM'):
+        return jsonify({'success': False, 'error': 'Plan no válido.'}), 400
+    if user.id == request.user.id and (new_role != 'admin' or not new_active):
+        return jsonify({
+            'success': False,
+            'error': 'No puedes quitarte tu propio rol admin ni desactivar tu cuenta.'
+        }), 400
+
+    removes_active_admin = user.is_admin and (
+        new_role != 'admin' or not new_active
+    )
+    if removes_active_admin and User.query.filter_by(
+        role='admin', is_active=True
+    ).count() <= 1:
+        return jsonify({
+            'success': False,
+            'error': 'Debe permanecer al menos un administrador activo.'
+        }), 409
+
+    if 'role' in data:
+        user.role = new_role
+    if 'is_active' in data:
+        user.is_active = new_active
+        if not new_active:
+            LoginSession.query.filter_by(
+                user_id=user.id, is_active=True
+            ).update({'is_active': False})
+    if 'subscription_plan' in data:
+        user.subscription_plan = new_plan
+        user.subscription_status = 'active'
+        user.subscription_expires = (
+            datetime.utcnow() + timedelta(days=365)
+            if new_plan in ('PRO', 'PREMIUM') else None
+        )
+
+    try:
+        db.session.commit()
+        logger.info(
+            'Admin user %s updated account %s fields=%s',
+            request.user.id, user.id, ','.join(sorted(data))
+        )
+        return jsonify({'success': True, 'user': {
+            'id': user.id,
+            'username': user.username,
+            'role': user.role,
+            'subscription_plan': user.subscription_plan,
+            'is_active': user.is_active
+        }})
+    except Exception:
+        db.session.rollback()
+        logger.exception('Admin user update failed.')
+        return jsonify({'success': False, 'error': 'No se pudieron guardar los cambios.'}), 500
+
+
+@app.route('/api/admin/users/<int:user_id>/reset-password', methods=['POST'])
+@admin_required
+@rate_limit(10)
+def api_admin_reset_user_password(user_id):
+    if not request.is_json:
+        return jsonify({'success': False, 'error': 'Se requiere JSON.'}), 400
+    user = db.session.get(User, user_id)
+    if not user:
+        return jsonify({'success': False, 'error': 'Usuario no encontrado.'}), 404
+    if user.id == request.user.id:
+        return jsonify({
+            'success': False,
+            'error': 'Usa el cambio de contraseña de tu perfil para tu propia cuenta.'
+        }), 400
+
+    temporary_password = secrets.token_urlsafe(24)
+    user.set_password(temporary_password)
+    LoginSession.query.filter_by(
+        user_id=user.id, is_active=True
+    ).update({'is_active': False})
+    try:
+        db.session.commit()
+        logger.info('Admin user %s reset password for account %s', request.user.id, user.id)
+        return jsonify({'success': True, 'temporary_password': temporary_password})
+    except Exception:
+        db.session.rollback()
+        logger.exception('Admin password reset failed.')
+        return jsonify({'success': False, 'error': 'No se pudo restablecer la contraseña.'}), 500
 
 
 @app.route('/api/user/profile', methods=['PUT', 'POST'])
@@ -1944,16 +2297,20 @@ def _paypal_public_approval_url(provider_subscription):
 def api_get_subscription():
     """Obtener suscripción actual del usuario"""
     user = get_current_user()
-    verified = has_verified_paid_subscription(user)
-    effective_plan = user.subscription_plan if verified else 'FREE'
+    verified = user.is_admin or has_verified_paid_subscription(user)
+    effective_plan = 'PREMIUM' if user.is_admin else (
+        user.subscription_plan if verified else 'FREE'
+    )
     
     return jsonify({
         'success': True,
         'subscription': {
             'plan': effective_plan,
-            'status': user.subscription_status if verified else 'payment_required',
+            'status': 'active' if user.is_admin else (
+                user.subscription_status if verified else 'payment_required'
+            ),
             'expires_at': user.subscription_expires.isoformat() if user.subscription_expires else None,
-            'is_active': user.has_active_subscription() and verified
+            'is_active': user.is_admin or (user.has_active_subscription() and verified)
         }
     })
 
@@ -2861,9 +3218,11 @@ def api_chat_command():
     command_parts = command.split()
     if command_parts and command_parts[0].lower() == '/trade':
         if (
-            request.user.subscription_plan != 'PREMIUM' or
-            not request.user.has_active_subscription() or
-            not has_verified_paid_subscription(request.user)
+            not request.user.is_admin and (
+                request.user.subscription_plan != 'PREMIUM' or
+                not request.user.has_active_subscription() or
+                not has_verified_paid_subscription(request.user)
+            )
         ):
             return jsonify({
                 'success': False,
@@ -3559,6 +3918,7 @@ DASHBOARD_HTML = """
         <div style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
             <span id="nav-user-name" style="font-size: 13px; color: var(--text); font-weight: 600;">Usuario: Invitado</span>
             <span id="nav-plan-badge" style="font-size: 11px; padding: 4px 10px; border-radius: 12px; background: rgba(212,175,55,0.15); color: var(--gold); border: 1px solid var(--gold); font-weight: 700;">Plan: FREE</span>
+            <a id="admin-panel-link" href="/admin" style="display:none; color:var(--gold); font-size:12px;">Administración</a>
             <button class="btn btn-purple" onclick="openPlansModal()" style="font-size:12px; padding:6px 14px; margin:0;">Planes ($0 - $19.99)</button>
             <button class="btn" onclick="openProfileModal()" style="font-size:12px; padding:6px 14px; margin:0;">Perfil</button>
             <button class="btn btn-red" onclick="logout()" style="font-size:12px; padding:6px 14px; margin:0;">Salir</button>
@@ -4509,6 +4869,8 @@ DASHBOARD_HTML = """
                     const u = d.user;
                     const previousPlan = currentSubscriptionPlan;
                     currentSubscriptionPlan = u.subscription_plan || 'FREE';
+                    const adminLink = document.getElementById('admin-panel-link');
+                    if (adminLink) adminLink.style.display = u.role === 'admin' ? 'inline' : 'none';
                     if (previousPlan !== currentSubscriptionPlan) {
                         lastPredictionRequestAt = 0;
                         lastAIRequestAt = 0;
@@ -4842,11 +5204,11 @@ DASHBOARD_HTML = """
                     document.getElementById('pred-backtest').textContent =
                         typeof p.walk_forward_accuracy === 'number' ?
                             (p.walk_forward_accuracy * 100).toFixed(1) + '% (' +
-                                (p.walk_forward_samples || 0) + ' pruebas)' : 'Muestra insuficiente';
+                                (p.walk_forward_samples || 0) + ' ventanas)' : 'Muestra insuficiente';
                     document.getElementById('pred-adaptive-backtest').textContent =
                         typeof p.adaptive_walk_forward_accuracy === 'number' ?
                             (p.adaptive_walk_forward_accuracy * 100).toFixed(1) + '% (' +
-                                (p.adaptive_walk_forward_samples || 0) + ' pruebas sin fuga)' :
+                                (p.adaptive_walk_forward_samples || 0) + ' ventanas independientes)' :
                             'Muestra insuficiente';
                     const modelLabels = {
                         ema: 'EMA',

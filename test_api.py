@@ -56,7 +56,7 @@ def test_api():
         print(f"✅ Status: {response.status_code}")
         
         # Verificar campos necesarios
-        required_fields = ['price', 'symbol', 'decimals', 'candles', 'balance']
+        required_fields = ['price', 'symbol', 'decimals', 'candles']
         for field in required_fields:
             if field in data:
                 print(f"  ✅ {field}: {type(data[field]).__name__}")

@@ -1,5 +1,5 @@
 #!/usr/bin/env pwsh
-# Setup script for Trading Bot project
+# Setup script for the Trading Platform project
 
 Write-Host "=" * 70 -ForegroundColor Cyan
 Write-Host "Trading Bot Project Setup" -ForegroundColor Green
@@ -27,7 +27,7 @@ if ($LASTEXITCODE -eq 0) {
 
 # Verify code compiles
 Write-Host "`n[3/3] Verifying code compilation..." -ForegroundColor Yellow
-python -m py_compile trading_bot.py
+python -m py_compile src/app.py src/models.py src/market_data.py src/security.py
 if ($LASTEXITCODE -eq 0) {
     Write-Host "✓ Code compiles successfully" -ForegroundColor Green
 } else {
@@ -38,8 +38,5 @@ if ($LASTEXITCODE -eq 0) {
 Write-Host "`n" + ("=" * 70) -ForegroundColor Cyan
 Write-Host "Setup Complete!" -ForegroundColor Green
 Write-Host "=" * 70
-Write-Host "`nTo run the bot:" -ForegroundColor Cyan
-Write-Host "  python trading_bot.py`n" -ForegroundColor White
-
-Write-Host "To debug in VS Code:" -ForegroundColor Cyan
-Write-Host "  Press F5 and select 'Python: Trading Bot (Debug)'`n" -ForegroundColor White
+Write-Host "`nTo run the platform:" -ForegroundColor Cyan
+Write-Host "  python src/app.py`n" -ForegroundColor White
